@@ -1,0 +1,20 @@
+diff --git a/src/dcache.vhd b/src/dcache.vhd
+index df7ee84..077e1b7 100644
+--- a/src/dcache.vhd
++++ b/src/dcache.vhd
+@@ -387,6 +387,7 @@ begin
+ 
+                         -- I_mem_done indica fin del burst entero.
+                         if I_mem_done = '1' then
++                            O_mem_rd_en <= '0';  -- si sigue alto, el controlador repite la operacion
+                             -- En el mismo ciclo viene el ultimo halfword en
+                             -- I_mem_rdata (el valid pulsa simultaneamente).
+                             -- Ensamblamos las 4 palabras de 32 bits desde los
+@@ -451,6 +452,7 @@ begin
+                         end if;
+ 
+                         if I_mem_done = '1' then
++                            O_mem_wr_en <= '0';  -- si sigue alto, el controlador repite la operacion
+                             if halfword_idx = '0' then
+                                 halfword_idx <= '1';
+                                 state        <= S_WR_REQ;
