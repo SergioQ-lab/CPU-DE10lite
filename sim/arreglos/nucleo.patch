@@ -1,0 +1,144 @@
+diff --git a/src/cpu_core.vhd b/src/cpu_core.vhd
+index b82876f..5bd742f 100644
+--- a/src/cpu_core.vhd
++++ b/src/cpu_core.vhd
+@@ -362,6 +362,10 @@ architecture Behavioral of cpu_core is
+ 
+     -- Datos finales para el banco de registros (combinacionales en WB)
+     signal wb_load_data : word_t;
++    -- Dato leido, retenido mientras WB esta detenida
++    signal wb_rdata      : word_t;
++    signal wb_rdata_hold : word_t := (others => '0');
++    signal wb_held       : std_logic := '0';
+     signal wb_data      : word_t;
+ 
+     -- Hazard signals
+@@ -387,6 +391,11 @@ architecture Behavioral of cpu_core is
+     signal trap_enter : std_logic;
+     signal trap_exit  : std_logic;
+     signal trap_any   : std_logic;
++    -- La instruccion en EX actua sobre los CSR solo en su ultimo ciclo
++    signal ex_commit      : std_logic;
++    signal csr_valid      : std_logic;
++    signal csr_trap_enter : std_logic;
++    signal csr_trap_exit  : std_logic;
+     signal trap_cause : word_t;
+     signal trap_tval  : word_t;
+     signal trap_pc    : word_t;
+@@ -523,19 +532,27 @@ begin
+     ex_csr_src <= (X"000000" & "000" & id_ex.rs1) when id_ex.csr_imm = '1'
+                                                   else ex_a_after_fwd;
+ 
++    -- Mientras EX esta detenida (espera de la SDRAM) la misma instruccion sigue
++    -- aqui varios ciclos. Sin este filtro se repetirian la escritura del CSR y
++    -- la entrada o salida de trampa.
++    ex_commit      <= not h_stall_id_ex;
++    csr_valid      <= id_ex.valid and ex_commit;
++    csr_trap_enter <= trap_enter and ex_commit;
++    csr_trap_exit  <= trap_exit and ex_commit;
++
+     csr_inst : csr_unit port map (
+         I_clk         => I_clk,
+         I_reset       => I_reset,
+-        I_valid       => id_ex.valid,
++        I_valid       => csr_valid,
+         I_csr_op      => id_ex.csr_op,
+         I_csr_addr    => id_ex.csr_addr,
+         I_src         => ex_csr_src,
+         O_rdata       => ex_csr_rdata,
+-        I_trap_enter  => trap_enter,
++        I_trap_enter  => csr_trap_enter,
+         I_trap_pc     => trap_pc,
+         I_trap_cause  => trap_cause,
+         I_trap_tval   => trap_tval,
+-        I_trap_exit   => trap_exit,
++        I_trap_exit   => csr_trap_exit,
+         O_mtvec       => csr_mtvec,
+         O_mepc        => csr_mepc,
+         O_mstatus_mie => open
+@@ -831,7 +848,10 @@ begin
+     end process;
+ 
+     -- Salidas al D-bus (la direccion ya esta latcheada en ex_mem.addr)
+-    O_dmem_addr  <= ex_mem.addr;
++    -- Solo load/store ponen direccion: si no, un resultado de la ALU de la forma
++    -- 0x2xxx_xxxx parece un acceso a la SDRAM y puede detener el pipeline.
++    O_dmem_addr  <= ex_mem.addr when (ex_mem.mem_re or ex_mem.mem_we) = '1'
++                                else (others => '0');
+     O_dmem_wdata <= mem_dbus_wd;
+     O_dmem_we    <= ex_mem.mem_we;
+     O_dmem_be    <= mem_dbus_be;
+@@ -844,7 +864,22 @@ begin
+     -- tamano y signo, luego seleccionamos la fuente final con el mux
+     -- wb_src y entregamos el valor al banco de registros.
+     ---------------------------------------------------------------------------
+-    wb_load_proc : process (mem_wb, I_dmem_rdata)
++    -- I_dmem_rdata solo es valido el primer ciclo de WB: si WB se detiene porque
++    -- el acceso siguiente espera, ese acceso cambia el dato del bus.
++    wb_hold_proc : process (I_clk)
++    begin
++        if rising_edge(I_clk) then
++            if I_reset = '1' or h_stall_mem_wb = '0' then
++                wb_held <= '0';
++            elsif wb_held = '0' then
++                wb_rdata_hold <= I_dmem_rdata;
++                wb_held       <= '1';
++            end if;
++        end if;
++    end process;
++    wb_rdata <= wb_rdata_hold when wb_held = '1' else I_dmem_rdata;
++
++    wb_load_proc : process (mem_wb, wb_rdata)
+         variable v_byte_off : integer range 0 to 3;
+         variable v_byte : std_logic_vector(7 downto 0);
+         variable v_half : std_logic_vector(15 downto 0);
+@@ -853,36 +888,36 @@ begin
+         case mem_wb.mem_op is
+             when MEM_B =>
+                 case v_byte_off is
+-                    when 0 => v_byte := I_dmem_rdata(7  downto  0);
+-                    when 1 => v_byte := I_dmem_rdata(15 downto  8);
+-                    when 2 => v_byte := I_dmem_rdata(23 downto 16);
+-                    when 3 => v_byte := I_dmem_rdata(31 downto 24);
++                    when 0 => v_byte := wb_rdata(7  downto  0);
++                    when 1 => v_byte := wb_rdata(15 downto  8);
++                    when 2 => v_byte := wb_rdata(23 downto 16);
++                    when 3 => v_byte := wb_rdata(31 downto 24);
+                 end case;
+                 wb_load_data <= (31 downto 8 => v_byte(7)) & v_byte;
+             when MEM_BU =>
+                 case v_byte_off is
+-                    when 0 => v_byte := I_dmem_rdata(7  downto  0);
+-                    when 1 => v_byte := I_dmem_rdata(15 downto  8);
+-                    when 2 => v_byte := I_dmem_rdata(23 downto 16);
+-                    when 3 => v_byte := I_dmem_rdata(31 downto 24);
++                    when 0 => v_byte := wb_rdata(7  downto  0);
++                    when 1 => v_byte := wb_rdata(15 downto  8);
++                    when 2 => v_byte := wb_rdata(23 downto 16);
++                    when 3 => v_byte := wb_rdata(31 downto 24);
+                 end case;
+                 wb_load_data <= X"000000" & v_byte;
+             when MEM_H =>
+                 if mem_wb.addr_lsb(1) = '0' then
+-                    v_half := I_dmem_rdata(15 downto 0);
++                    v_half := wb_rdata(15 downto 0);
+                 else
+-                    v_half := I_dmem_rdata(31 downto 16);
++                    v_half := wb_rdata(31 downto 16);
+                 end if;
+                 wb_load_data <= (31 downto 16 => v_half(15)) & v_half;
+             when MEM_HU =>
+                 if mem_wb.addr_lsb(1) = '0' then
+-                    v_half := I_dmem_rdata(15 downto 0);
++                    v_half := wb_rdata(15 downto 0);
+                 else
+-                    v_half := I_dmem_rdata(31 downto 16);
++                    v_half := wb_rdata(31 downto 16);
+                 end if;
+                 wb_load_data <= X"0000" & v_half;
+             when others =>
+-                wb_load_data <= I_dmem_rdata;
++                wb_load_data <= wb_rdata;
+         end case;
+     end process;
+ 
